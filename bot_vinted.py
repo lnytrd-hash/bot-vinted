@@ -5,10 +5,8 @@ import time
 from datetime import datetime
 from curl_cffi import requests
 
-# ==========================================
-# 1. CONFIGURATION UTILISATEUR
-# ==========================================
-DISCORD_WEBHOOK_URL = "COLLEZ_VOTRE_WEBHOOK_DISCORD_ICI"
+# Récupération automatique du Webhook depuis le coffre-fort GitHub
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
 
 MOTS_CLES = [
     "quarter zip",
@@ -30,13 +28,8 @@ MOTS_BANNIS = [
     "trou", "troué", "tache", "taché", "déchiré", "abîmé", "défaut"
 ]
 
-DELAI_MIN = 120
-DELAI_MAX = 180
 FICHIER_MEMOIRE = "seen_items.json"
 
-# ==========================================
-# 2. GESTION DE LA MÉMOIRE (ANTI-DOUBLONS)
-# ==========================================
 def charger_annonces_vues():
     if os.path.exists(FICHIER_MEMOIRE):
         try:
@@ -51,13 +44,9 @@ def sauvegarder_annonces_vues(seen_ids):
     with open(FICHIER_MEMOIRE, "w", encoding="utf-8") as f:
         json.dump(liste_recente, f)
 
-# ==========================================
-# 3. CONNEXION À LA NOUVELLE API VINTED
-# ==========================================
 def creer_session_vinted():
     session = requests.Session(impersonate="chrome124")
-    # Récupération d'un cookie visiteur léger sur vinted.fr
-    resp = session.get(
+    session.get(
         "https://www.vinted.fr/404",
         headers={"Accept-Language": "fr-FR,fr;q=0.9"},
         timeout=15
@@ -98,13 +87,6 @@ def chercher_articles(session, cookie_header, mot_cle):
 
     resp = session.get(url, params=params, headers=headers, timeout=15)
 
-    if resp.status_code in (401, 403):
-        print("[i] Session expirée, renouvellement du cookie anonyme...")
-        session, cookie_header = creer_session_vinted()
-        if cookie_header:
-            headers["Cookie"] = cookie_header
-        resp = session.get(url, params=params, headers=headers, timeout=15)
-
     if resp.status_code == 200:
         data = resp.json()
         items = (
@@ -113,14 +95,11 @@ def chercher_articles(session, cookie_header, mot_cle):
             or (data.get("data", {}).get("items") if isinstance(data.get("data"), dict) else None)
             or []
         )
-        return items, session, cookie_header
+        return items
     else:
         print(f"[!] Erreur API ({resp.status_code}) sur '{mot_cle}'")
-        return [], session, cookie_header
+        return []
 
-# ==========================================
-# 4. FILTRAGE & ENVOI DISCORD
-# ==========================================
 def contient_mot_banni(titre):
     titre_lower = titre.lower()
     return any(mot in titre_lower for mot in MOTS_BANNIS)
@@ -129,20 +108,6 @@ def extraire_montant(valeur):
     if isinstance(valeur, dict):
         return valeur.get("amount") or valeur.get("value")
     return valeur
-
-def envoyer_message_demarrage():
-    payload = {
-        "username": "Vinted Zara Monitor",
-        "content": "✅ **Bot Vinted connecté !** La surveillance des quarter-zips Zara (2 € - 10 €, tailles S/M/L) est active."
-    }
-    try:
-        r = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
-        if r.status_code in (200, 204):
-            print("📨 Message de confirmation envoyé sur votre salon Discord !")
-        else:
-            print(f"[!] Erreur Webhook Discord au démarrage : code {r.status_code}")
-    except Exception as e:
-        print(f"[!] Impossible de joindre Discord : {e}")
 
 def envoyer_discord(item, mot_cle):
     titre = item.get("title") or "Article Zara"
@@ -191,83 +156,62 @@ def envoyer_discord(item, mot_cle):
             {"name": "🔎 Recherche", "value": f"`{mot_cle}`", "inline": True},
         ],
         "footer": {
-            "text": f"Détecté à {datetime.now().strftime('%H:%M:%S')} • Cliquez sur le titre pour ouvrir Vinted"
+            "text": f"Cloud Bot • Détecté à {datetime.now().strftime('%H:%M:%S')}"
         }
     }
 
     if photo_url:
         embed["image"] = {"url": photo_url}
 
-    payload = {
-        "username": "Vinted Zara Monitor",
-        "embeds": [embed]
-    }
+    requests.post(
+        DISCORD_WEBHOOK_URL,
+        json={"username": "Vinted Zara Cloud", "embeds": [embed]},
+        timeout=10
+    )
 
-    try:
-        r = requests.post(DISCORD_WEBHOOK_URL, json=payload, timeout=10)
-        if r.status_code not in (200, 204):
-            print(f"[!] Erreur Webhook Discord : code {r.status_code}")
-    except Exception as e:
-        print(f"[!] Impossible d'envoyer sur Discord : {e}")
-
-# ==========================================
-# 5. BOUCLE PRINCIPALE
-# ==========================================
 def main():
-    if "COLLEZ_VOTRE_WEBHOOK" in DISCORD_WEBHOOK_URL:
-        print("❌ ERREUR : Vous devez coller votre URL de Webhook Discord à la ligne 11 du script !")
+    if not DISCORD_WEBHOOK_URL:
+        print("❌ ERREUR : Le secret DISCORD_WEBHOOK_URL est introuvable dans GitHub !")
         return
 
     seen_ids = charger_annonces_vues()
     premier_lancement = (len(seen_ids) == 0)
 
-    print("🚀 Démarrage du bot Vinted (Zara Quarter Zip | 2€ - 10€ | Tailles S, M, L)...")
-    envoyer_message_demarrage()
     session, cookie_header = creer_session_vinted()
+    nouveautes = 0
+
+    for mot_cle in MOTS_CLES:
+        items = chercher_articles(session, cookie_header, mot_cle)
+        for item in reversed(items):
+            item_id = str(item.get("id", ""))
+            if not item_id or item_id in seen_ids:
+                continue
+
+            seen_ids.add(item_id)
+            titre = item.get("title", "")
+
+            if contient_mot_banni(titre):
+                continue
+
+            if not premier_lancement:
+                print(f"✅ Nouvelle annonce : {titre}")
+                envoyer_discord(item, mot_cle)
+                nouveautes += 1
+                time.sleep(1.5)
+
+        time.sleep(random.uniform(2, 4))
+
+    sauvegarder_annonces_vues(seen_ids)
 
     if premier_lancement:
-        print("📥 Premier lancement : mémorisation des annonces déjà en ligne...")
-
-    while True:
-        nouveautes_cycle = 0
-
-        for mot_cle in MOTS_CLES:
-            try:
-                items, session, cookie_header = chercher_articles(session, cookie_header, mot_cle)
-                for item in reversed(items):
-                    item_id = str(item.get("id", ""))
-                    if not item_id or item_id in seen_ids:
-                        continue
-
-                    seen_ids.add(item_id)
-                    titre = item.get("title", "")
-
-                    if contient_mot_banni(titre):
-                        continue
-
-                    if not premier_lancement:
-                        print(f"✅ Nouvelle annonce trouvée : {titre} ({mot_cle})")
-                        envoyer_discord(item, mot_cle)
-                        nouveautes_cycle += 1
-                        time.sleep(1.5)
-
-                time.sleep(random.uniform(4, 7))
-
-            except Exception as e:
-                print(f"[!] Erreur lors de la recherche '{mot_cle}' : {e}")
-
-        sauvegarder_annonces_vues(seen_ids)
-
-        if premier_lancement:
-            print(f"✅ Initialisation terminée ({len(seen_ids)} annonces actuelles enregistrées). Surveillance active !")
-            premier_lancement = False
-        else:
-            heure = datetime.now().strftime("%H:%M:%S")
-            print(f"[{heure}] Scan terminé ({nouveautes_cycle} nouveauté(s)).")
-
-        attente = random.randint(DELAI_MIN, DELAI_MAX)
-        print(f"⏳ Prochain scan dans {attente} secondes...\n")
-        time.sleep(attente)
+        requests.post(
+            DISCORD_WEBHOOK_URL,
+            json={"username": "Vinted Zara Cloud", "content": "☁️ **Bot Cloud GitHub activé !** Vous pouvez éteindre votre PC, la surveillance tourne 24h/24."},
+            timeout=10
+        )
+        print(f"Initialisation terminée ({len(seen_ids)} annonces mémorisées).")
+    else:
+        print(f"Scan terminé ({nouveautes} nouveauté(s)).")
 
 if __name__ == "__main__":
     main()
