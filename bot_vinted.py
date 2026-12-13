@@ -1,34 +1,114 @@
 import json
 import os
 import random
+import re
 import time
+import unicodedata
 from datetime import datetime
 from curl_cffi import requests
 
 # Récupération automatique du Webhook depuis le coffre-fort GitHub
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
 
+# Recherches multilingues (FR + EN + NL + ES + IT, tous achetable depuis Vinted France)
 MOTS_CLES = [
     "quarter zip",
-    "col camionneur",
-    "col zippé",
-    "demi zip"
+    "half zip",
+    "pull col camionneur",
+    "sweat col zippé",
+    "trui halve rits",         # Néerlandais (pull demi-zip)
+    "sweater rits",            # Néerlandais (sweat zippé)
+    "media cremallera",        # Espagnol (Zara Espagne = très gros volume à petit prix)
+    "mezza zip"                # Italien
 ]
 
 PRIX_MIN = 2
-PRIX_MAX = 10
+PRIX_MAX = 8                           # Maximum 8 €
 BRAND_IDS = ["12"]                     # 12 = Zara
+CATALOG_IDS = ["79"]                   # 79 = Sweats et pulls Homme uniquement
 SIZE_IDS = ["207", "208", "209"]       # S, M, L Homme
 STATUS_IDS = ["6", "1", "2", "3"]      # Neuf avec/sans étiquette, Très bon état, Bon état
 
+# Couleurs Vinted : 1=Noir, 3=Gris, 4=Beige, 12=Blanc, 20=Crème/Écru, 27=Bleu marine
+COLOR_IDS = ["1", "3", "4", "12", "20", "27"]
+
+# Expressions validant un col 1/4 zip dans TOUTES les langues (FR, EN, NL, ES, IT, PT, DE)
+EXPRESSIONS_OBLIGATOIRES = [
+    # International / Anglais
+    "quarter zip", "quarter-zip", "quarterzip", "1/4 zip", "1/4-zip", "1/4",
+    "half zip", "half-zip", "halfzip",
+    # Français
+    "camionneur", "demi zip", "demi-zip", "mi zip", "mi-zip", "col zip", "col montant zip",
+    # Néerlandais / Flamand
+    "halve rits", "korte rits", "ritskraag", "kraag met rits", "met rits", "zip trui", "rits trui",
+    # Espagnol
+    "media cremallera", "cuello cremallera", "cuello con cremallera", "cremallera pecho",
+    # Italien
+    "mezza zip", "collo zip", "collo con zip", "zip corta",
+    # Portugais & Allemand
+    "meio fecho", "fecho na gola", "halber reissverschluss", "troyer"
+]
+
+# Liste noire multilingue (Manteaux, zips intégraux, capuches, femmes, enfants, défauts, couleurs vives)
 MOTS_BANNIS = [
-    "femme", "woman", "women", "fille", "girl",
-    "kids", "kid", "enfant", "enfants", "junior", "garçon", "ans",
-    "crop", "cropped", "court",
-    "trou", "troué", "tache", "taché", "déchiré", "abîmé", "défaut"
+    # Manteaux, vestes & gilets à zip intégral (FR/EN/NL/ES/IT)
+    "parka", "manteau", "doudoune", "blouson", "veste", "bomber", "trench", "anorak",
+    "coupe-vent", "coupe vent", "matelasse", "matelassee", "fourrure", "cardigan", "gilet",
+    "sans manche", "sans manches", "full zip", "full-zip", "jacket", "coat", "puffer", "windbreaker",
+    "jas", "winterjas", "zomerjas", "gewatteerd", "bodywarmer",          # NL manteaux/vestes
+    "chaqueta", "abrigo", "cazadora", "chaleco", "plumifero",            # ES manteaux/vestes
+    "giacca", "giubbotto", "cappotto", "piumino",                        # IT manteaux/vestes
+    # Capuches et hors-catégorie
+    "capuche", "hoodie", "capuchon", "capucha", "cappuccio",
+    "chemise", "surchemise", "overhemd", "camisa", "camicia",
+    "pantalon", "jean", "broek", "jogging", "short", "robe", "jupe",
+    # Femme & Enfant (FR/EN/NL/ES/IT)
+    "femme", "woman", "women", "fille", "girl", "dames", "vrouw", "meisje", "mujer", "chica", "donna",
+    "kids", "kid", "enfant", "enfants", "junior", "garcon", "bebe",
+    "kinderen", "kind", "jongen", "jongens", "nino", "ninos", "bambino",
+    "crop", "cropped",
+    # Défauts (FR/EN/NL/ES/IT)
+    "trou", "troue", "tache", "tachee", "dechire", "abime",
+    "hole", "stain", "vlek", "vlekje", "gat", "gaatje", "mancha", "roto", "macchia", "buco",
+    # Couleurs vives exclues (on ne garde que Noir, Blanc/Écru, Beige, Gris, Bleu marine)
+    "rouge", "red", "rood", "rojo", "rosso",
+    "rose", "pink", "roze", "rosa",
+    "jaune", "yellow", "geel", "amarillo", "giallo",
+    "orange", "oranje", "naranja", "arancione",
+    "vert", "green", "groen", "verde", "kaki", "khaki",
+    "violet", "purple", "paars", "lila", "morado", "viola",
+    "bleu ciel", "turquoise", "lichtblauw", "celeste", "fluo", "multicolore", "multicolor"
 ]
 
 FICHIER_MEMOIRE = "seen_items.json"
+
+def normaliser_texte(texte):
+    """Passe en minuscules et retire les accents (é->e, ü->u, ñ->n) dans toutes les langues."""
+    texte = (texte or "").lower()
+    texte = unicodedata.normalize("NFD", texte)
+    return "".join(c for c in texte if unicodedata.category(c) != "Mn")
+
+def article_valide(titre):
+    t = normaliser_texte(titre)
+
+    # 1. Rejeter les tailles enfants par âge en FR/NL/ES/IT/EN ("12 ans", "12 jaar", "12 anos", "12 anni", "12y")
+    if re.search(r"\b\d{1,2}\s*(ans|jaar|jaren|anos|anni|years|yrs)\b", t):
+        return False
+    # Rejeter les tailles enfants en centimètres ("140 cm", "152cm", "164 cm") très courantes aux Pays-Bas
+    if re.search(r"\b(116|122|128|134|140|146|152|158|164|170)\s*(cm)?\b", t):
+        return False
+
+    # 2. Rejeter si un mot banni est présent
+    for mot in MOTS_BANNIS:
+        mot_norm = normaliser_texte(mot)
+        if re.search(r"\b" + re.escape(mot_norm) + r"\b", t):
+            return False
+
+    # 3. Vérifier la présence d'un terme quarter-zip / demi-zip dans n'importe quelle langue
+    if not any(expr in t for expr in EXPRESSIONS_OBLIGATOIRES):
+        return False
+
+    return True
 
 def charger_annonces_vues():
     if os.path.exists(FICHIER_MEMOIRE):
@@ -40,7 +120,7 @@ def charger_annonces_vues():
     return set()
 
 def sauvegarder_annonces_vues(seen_ids):
-    liste_recente = list(seen_ids)[-3000:]
+    liste_recente = list(seen_ids)[-3500:]
     with open(FICHIER_MEMOIRE, "w", encoding="utf-8") as f:
         json.dump(liste_recente, f)
 
@@ -69,9 +149,12 @@ def chercher_articles(session, cookie_header, mot_cle):
         "price_from": str(PRIX_MIN),
         "price_to": str(PRIX_MAX),
         "order": "newest_first",
+        "catalog_ids": ",".join(CATALOG_IDS),
+        "color_ids": ",".join(COLOR_IDS),
         "attribute_ids[brand]": ",".join(BRAND_IDS),
         "attribute_ids[size]": ",".join(SIZE_IDS),
         "attribute_ids[status]": ",".join(STATUS_IDS),
+        "attribute_ids[color]": ",".join(COLOR_IDS),
     }
     headers = {
         "Accept": "application/json, text/plain, */*",
@@ -100,22 +183,42 @@ def chercher_articles(session, cookie_header, mot_cle):
         print(f"[!] Erreur API ({resp.status_code}) sur '{mot_cle}'")
         return []
 
-def contient_mot_banni(titre):
-    titre_lower = titre.lower()
-    return any(mot in titre_lower for mot in MOTS_BANNIS)
-
 def extraire_montant(valeur):
     if isinstance(valeur, dict):
         return valeur.get("amount") or valeur.get("value")
     return valeur
 
+def extraire_attribut_vinted(item, cles_possibles, nom_attribut=None, defaut="Non précisé"):
+    for cle in cles_possibles:
+        val = item.get(cle)
+        if isinstance(val, dict):
+            texte = val.get("title") or val.get("label") or val.get("value")
+            if texte:
+                return texte
+        elif isinstance(val, str) and val.strip():
+            return val.strip()
+
+    attributs = item.get("attributes")
+    if nom_attribut and isinstance(attributs, list):
+        for attr in attributs:
+            if isinstance(attr, dict) and attr.get("code") == nom_attribut:
+                return attr.get("value") or attr.get("title") or defaut
+    return defaut
+
 def envoyer_discord(item, mot_cle):
-    titre = item.get("title") or "Article Zara"
+    titre = item.get("title") or "Quarter-zip Zara"
     url_annonce = item.get("url") or item.get("path") or f"https://www.vinted.fr/items/{item.get('id')}"
     if str(url_annonce).startswith("/"):
         url_annonce = f"https://www.vinted.fr{url_annonce}"
 
-    prix = extraire_montant(item.get("price")) or item.get("price_amount") or "?"
+    prix = extraire_montant(item.get("price")) or item.get("price_amount")
+    try:
+        if prix is not None and float(str(prix).replace(",", ".")) > PRIX_MAX:
+            return
+    except ValueError:
+        pass
+
+    prix_affiche = prix or "?"
     prix_total = (
         extraire_montant(item.get("total_item_price"))
         or extraire_montant(item.get("total_price"))
@@ -123,12 +226,15 @@ def envoyer_discord(item, mot_cle):
         or item.get("total_price_amount")
     )
 
-    taille_raw = item.get("size_title") or item.get("size") or "Non précisée"
-    taille = taille_raw.get("title", "Non précisée") if isinstance(taille_raw, dict) else taille_raw
-    etat = item.get("status") or item.get("condition") or "Non précisé"
-
-    marque_raw = item.get("brand_title") or item.get("brand") or "Zara"
-    marque = marque_raw.get("title", "Zara") if isinstance(marque_raw, dict) else marque_raw
+    taille = extraire_attribut_vinted(
+        item, ["size_title", "size", "item_box_size"], nom_attribut="size", defaut="S / M / L"
+    )
+    etat = extraire_attribut_vinted(
+        item, ["status", "condition", "status_title"], nom_attribut="status", defaut="Bon / Très bon état"
+    )
+    couleur = extraire_attribut_vinted(
+        item, ["color", "color1"], nom_attribut="color", defaut="Neutre (Noir/Blanc/Gris/Beige/Marine)"
+    )
 
     photo_url = None
     if isinstance(item.get("photo"), dict):
@@ -140,7 +246,7 @@ def envoyer_discord(item, mot_cle):
     elif item.get("photo_url"):
         photo_url = item.get("photo_url")
 
-    affichage_prix = f"**{prix} €**"
+    affichage_prix = f"**{prix_affiche} €**"
     if prix_total:
         affichage_prix += f" *(~{prix_total} € avec frais)*"
 
@@ -152,11 +258,11 @@ def envoyer_discord(item, mot_cle):
             {"name": "💰 Prix", "value": affichage_prix, "inline": True},
             {"name": "📏 Taille", "value": str(taille), "inline": True},
             {"name": "✨ État", "value": str(etat), "inline": True},
-            {"name": "🏷️ Marque", "value": str(marque), "inline": True},
-            {"name": "🔎 Recherche", "value": f"`{mot_cle}`", "inline": True},
+            {"name": "🎨 Couleur", "value": str(couleur), "inline": True},
+            {"name": "🌍 Mot-clé", "value": f"`{mot_cle}`", "inline": True},
         ],
         "footer": {
-            "text": f"Cloud Bot • Détecté à {datetime.now().strftime('%H:%M:%S')}"
+            "text": f"Zara Max {PRIX_MAX}€ (FR/NL/ES/IT) • Détecté à {datetime.now().strftime('%H:%M:%S')}"
         }
     }
 
@@ -190,11 +296,11 @@ def main():
             seen_ids.add(item_id)
             titre = item.get("title", "")
 
-            if contient_mot_banni(titre):
+            if not article_valide(titre):
                 continue
 
             if not premier_lancement:
-                print(f"✅ Nouvelle annonce : {titre}")
+                print(f"✅ Quarter-zip valide trouvé : {titre} [{mot_cle}]")
                 envoyer_discord(item, mot_cle)
                 nouveautes += 1
                 time.sleep(1.5)
@@ -206,7 +312,10 @@ def main():
     if premier_lancement:
         requests.post(
             DISCORD_WEBHOOK_URL,
-            json={"username": "Vinted Zara Cloud", "content": "☁️ **Bot Cloud GitHub activé !** Vous pouvez éteindre votre PC, la surveillance tourne 24h/24."},
+            json={
+                "username": "Vinted Zara Cloud",
+                "content": f"🌍 **Filtre Multilingue (FR/NL/ES/IT) + 5 Couleurs activé !** Budget max : {PRIX_MAX} €."
+            },
             timeout=10
         )
         print(f"Initialisation terminée ({len(seen_ids)} annonces mémorisées).")
