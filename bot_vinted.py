@@ -7,106 +7,104 @@ import unicodedata
 from datetime import datetime
 from curl_cffi import requests
 
-# Récupération automatique du Webhook depuis le coffre-fort GitHub
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
-
-# Recherches multilingues (FR + EN + NL + ES + IT, tous achetable depuis Vinted France)
-MOTS_CLES = [
-    "quarter zip",
-    "half zip",
-    "pull col camionneur",
-    "sweat col zippé",
-    "trui halve rits",         # Néerlandais (pull demi-zip)
-    "sweater rits",            # Néerlandais (sweat zippé)
-    "media cremallera",        # Espagnol (Zara Espagne = très gros volume à petit prix)
-    "mezza zip"                # Italien
-]
 
 PRIX_MIN = 2
 PRIX_MAX = 8                           # Maximum 8 €
 BRAND_IDS = ["12"]                     # 12 = Zara
-CATALOG_IDS = ["79"]                   # 79 = Sweats et pulls Homme uniquement
 SIZE_IDS = ["207", "208", "209"]       # S, M, L Homme
 STATUS_IDS = ["6", "1", "2", "3"]      # Neuf avec/sans étiquette, Très bon état, Bon état
 
-# Couleurs Vinted : 1=Noir, 3=Gris, 4=Beige, 12=Blanc, 20=Crème/Écru, 27=Bleu marine
-COLOR_IDS = ["1", "3", "4", "12", "20", "27"]
+# Couleurs : 1 = Noir, 27 = Bleu marine, 9 = Bleu (beaucoup classent le marine en "Bleu", on filtre le bleu clair par texte)
+COLOR_IDS = ["1", "27", "9"]
 
-# Expressions validant un col 1/4 zip dans TOUTES les langues (FR, EN, NL, ES, IT, PT, DE)
-EXPRESSIONS_OBLIGATOIRES = [
-    # International / Anglais
-    "quarter zip", "quarter-zip", "quarterzip", "1/4 zip", "1/4-zip", "1/4",
-    "half zip", "half-zip", "halfzip",
-    # Français
-    "camionneur", "demi zip", "demi-zip", "mi zip", "mi-zip", "col zip", "col montant zip",
-    # Néerlandais / Flamand
-    "halve rits", "korte rits", "ritskraag", "kraag met rits", "met rits", "zip trui", "rits trui",
-    # Espagnol
-    "media cremallera", "cuello cremallera", "cuello con cremallera", "cremallera pecho",
-    # Italien
-    "mezza zip", "collo zip", "collo con zip", "zip corta",
-    # Portugais & Allemand
-    "meio fecho", "fecho na gola", "halber reissverschluss", "troyer"
+# Sous-catégories Homme Sweats & Pulls (79=Sweats/Pulls, 1814=Pulls col zippé, 267=Sweats, 1812=Cols roulés, 1815=Pulls hiver)
+TOUS_PULLS_IDS = "79,180,267,1811,1812,1814,1815"
+
+# Plan de recherche élargi :
+# 1) Toute la sous-catégorie officielle "Pulls à col zippé" (1814) SANS mot-clé (attrape même "Pull Zara M")
+# 2) Recherches courtes et souples dans toutes les langues sur l'ensemble des pulls/sweats
+RECHERCHES = [
+    {"label": "Rayon Cols Zippés", "search_text": "", "catalog_ids": "1814", "exiger_mot_zip": False},
+    {"label": "zip", "search_text": "zip", "catalog_ids": TOUS_PULLS_IDS, "exiger_mot_zip": True},
+    {"label": "zippé", "search_text": "zippé", "catalog_ids": TOUS_PULLS_IDS, "exiger_mot_zip": True},
+    {"label": "quarter / half zip", "search_text": "quarter zip", "catalog_ids": TOUS_PULLS_IDS, "exiger_mot_zip": True},
+    {"label": "camionneur", "search_text": "camionneur", "catalog_ids": TOUS_PULLS_IDS, "exiger_mot_zip": True},
+    {"label": "NL (rits)", "search_text": "rits", "catalog_ids": TOUS_PULLS_IDS, "exiger_mot_zip": True},
+    {"label": "ES (cremallera)", "search_text": "cremallera", "catalog_ids": TOUS_PULLS_IDS, "exiger_mot_zip": True},
 ]
 
-# Liste noire multilingue (Manteaux, zips intégraux, capuches, femmes, enfants, défauts, couleurs vives)
+# Un simple mot évoquant un zip ou col camionneur suffit désormais (beaucoup plus souple !)
+INDICES_ZIP = [
+    "zip", "zippe", "zipper", "camionneur", "1/4",
+    "rits", "ritsje", "ritskraag",          # Néerlandais
+    "cremallera",                           # Espagnol
+    "cerniera",                             # Italien
+    "fecho",                                # Portugais
+    "reissverschluss", "troyer"             # Allemand
+]
+
+# Liste noire : bloque vestes, gilets full-zip, capuches, femmes/enfants, défauts ET toutes les couleurs hors Noir/Marine
 MOTS_BANNIS = [
-    # Manteaux, vestes & gilets à zip intégral (FR/EN/NL/ES/IT)
+    # Manteaux, vestes & gilets ouverts (zip intégral)
     "parka", "manteau", "doudoune", "blouson", "veste", "bomber", "trench", "anorak",
-    "coupe-vent", "coupe vent", "matelasse", "matelassee", "fourrure", "cardigan", "gilet",
-    "sans manche", "sans manches", "full zip", "full-zip", "jacket", "coat", "puffer", "windbreaker",
-    "jas", "winterjas", "zomerjas", "gewatteerd", "bodywarmer",          # NL manteaux/vestes
-    "chaqueta", "abrigo", "cazadora", "chaleco", "plumifero",            # ES manteaux/vestes
-    "giacca", "giubbotto", "cappotto", "piumino",                        # IT manteaux/vestes
+    "coupe-vent", "coupe vent", "matelasse", "matelassee", "fourrure",
+    "cardigan", "gilet", "vest", "sans manche", "sans manches", "full zip", "full-zip", "zip integral",
+    "jacket", "coat", "puffer", "windbreaker", "jas", "winterjas", "zomerjas", "bodywarmer",
+    "chaqueta", "abrigo", "cazadora", "chaleco", "rebeca", "giacca", "giubbotto", "cappotto",
     # Capuches et hors-catégorie
-    "capuche", "hoodie", "capuchon", "capucha", "cappuccio",
+    "capuche", "hoodie", "hooded", "capuchon", "capucha", "cappuccio",
     "chemise", "surchemise", "overhemd", "camisa", "camicia",
-    "pantalon", "jean", "broek", "jogging", "short", "robe", "jupe",
-    # Femme & Enfant (FR/EN/NL/ES/IT)
+    "pantalon", "jean", "broek", "jogging", "short", "robe", "jupe", "polo",
+    # Femme & Enfant
     "femme", "woman", "women", "fille", "girl", "dames", "vrouw", "meisje", "mujer", "chica", "donna",
     "kids", "kid", "enfant", "enfants", "junior", "garcon", "bebe",
     "kinderen", "kind", "jongen", "jongens", "nino", "ninos", "bambino",
     "crop", "cropped",
-    # Défauts (FR/EN/NL/ES/IT)
+    # Défauts
     "trou", "troue", "tache", "tachee", "dechire", "abime",
-    "hole", "stain", "vlek", "vlekje", "gat", "gaatje", "mancha", "roto", "macchia", "buco",
-    # Couleurs vives exclues (on ne garde que Noir, Blanc/Écru, Beige, Gris, Bleu marine)
-    "rouge", "red", "rood", "rojo", "rosso",
+    "hole", "stain", "vlek", "gat", "mancha", "roto", "macchia", "buco",
+    # Couleurs exclues (on ne garde QUE Noir et Bleu Marine)
+    "blanc", "blanche", "white", "wit", "blanco", "bianco", "ecru", "creme", "ivoire",
+    "beige", "camel", "sable", "taupe", "marron", "brun", "brown", "bruin", "marron",
+    "gris", "grise", "grey", "gray", "grijs", "grigio", "anthracite",
+    "bleu ciel", "bleu clair", "bleu roi", "bleu electrique", "turquoise", "cyan", "azur",
+    "light blue", "sky blue", "royal blue", "lichtblauw", "helderblauw", "azul claro", "celeste", "azzurro",
+    "rouge", "red", "rood", "rojo", "rosso", "bordeaux",
     "rose", "pink", "roze", "rosa",
     "jaune", "yellow", "geel", "amarillo", "giallo",
     "orange", "oranje", "naranja", "arancione",
     "vert", "green", "groen", "verde", "kaki", "khaki",
     "violet", "purple", "paars", "lila", "morado", "viola",
-    "bleu ciel", "turquoise", "lichtblauw", "celeste", "fluo", "multicolore", "multicolor"
+    "fluo", "multicolore", "multicolor", "raye", "rayures"
 ]
 
 FICHIER_MEMOIRE = "seen_items.json"
 
 def normaliser_texte(texte):
-    """Passe en minuscules et retire les accents (é->e, ü->u, ñ->n) dans toutes les langues."""
     texte = (texte or "").lower()
     texte = unicodedata.normalize("NFD", texte)
     return "".join(c for c in texte if unicodedata.category(c) != "Mn")
 
-def article_valide(titre):
+def article_valide(titre, exiger_mot_zip=True):
     t = normaliser_texte(titre)
 
-    # 1. Rejeter les tailles enfants par âge en FR/NL/ES/IT/EN ("12 ans", "12 jaar", "12 anos", "12 anni", "12y")
+    # 1. Bloquer tailles enfants en âge ou en centimètres (NL/FR/ES/IT)
     if re.search(r"\b\d{1,2}\s*(ans|jaar|jaren|anos|anni|years|yrs)\b", t):
         return False
-    # Rejeter les tailles enfants en centimètres ("140 cm", "152cm", "164 cm") très courantes aux Pays-Bas
     if re.search(r"\b(116|122|128|134|140|146|152|158|164|170)\s*(cm)?\b", t):
         return False
 
-    # 2. Rejeter si un mot banni est présent
+    # 2. Bloquer les mots interdits (vestes, gilets, capuches, autres couleurs...)
     for mot in MOTS_BANNIS:
         mot_norm = normaliser_texte(mot)
         if re.search(r"\b" + re.escape(mot_norm) + r"\b", t):
             return False
 
-    # 3. Vérifier la présence d'un terme quarter-zip / demi-zip dans n'importe quelle langue
-    if not any(expr in t for expr in EXPRESSIONS_OBLIGATOIRES):
-        return False
+    # 3. Si on cherche hors du rayon "Pulls à col zippé", vérifier qu'il y a bien une mention de zip
+    if exiger_mot_zip:
+        if not any(ind in t for ind in INDICES_ZIP):
+            return False
 
     return True
 
@@ -120,7 +118,7 @@ def charger_annonces_vues():
     return set()
 
 def sauvegarder_annonces_vues(seen_ids):
-    liste_recente = list(seen_ids)[-3500:]
+    liste_recente = list(seen_ids)[-4000:]
     with open(FICHIER_MEMOIRE, "w", encoding="utf-8") as f:
         json.dump(liste_recente, f)
 
@@ -139,23 +137,34 @@ def creer_session_vinted():
     cookie_header = "; ".join(f"{k}={v}" for k, v in cookies_dict.items())
     return session, cookie_header
 
-def chercher_articles(session, cookie_header, mot_cle):
+def chercher_articles(session, cookie_header, search_text, catalog_ids):
+    # On interroge d'abord la nouvelle passerelle, avec repli automatique si besoin
     url = "https://api.vinted.fr/svc-catalogue/items"
-    params = {
-        "page": "1",
-        "per_page": "24",
-        "search_text": mot_cle,
-        "currency": "EUR",
-        "price_from": str(PRIX_MIN),
-        "price_to": str(PRIX_MAX),
-        "order": "newest_first",
-        "catalog_ids": ",".join(CATALOG_IDS),
-        "color_ids": ",".join(COLOR_IDS),
-        "attribute_ids[brand]": ",".join(BRAND_IDS),
-        "attribute_ids[size]": ",".join(SIZE_IDS),
-        "attribute_ids[status]": ",".join(STATUS_IDS),
-        "attribute_ids[color]": ",".join(COLOR_IDS),
-    }
+    params = [
+        ("page", "1"),
+        ("per_page", "50"),
+        ("search_text", search_text),
+        ("currency", "EUR"),
+        ("price_from", str(PRIX_MIN)),
+        ("price_to", str(PRIX_MAX)),
+        ("order", "newest_first"),
+        ("catalog_ids", catalog_ids),
+        ("color_ids", ",".join(COLOR_IDS)),
+        ("attribute_ids[brand]", ",".join(BRAND_IDS)),
+        ("attribute_ids[size]", ",".join(SIZE_IDS)),
+        ("attribute_ids[status]", ",".join(STATUS_IDS)),
+        ("attribute_ids[color]", ",".join(COLOR_IDS)),
+    ]
+    # Doublon format tableau pour compatibilité totale entre endpoints Vinted
+    for b in BRAND_IDS:
+        params.append(("brand_ids[]", b))
+    for s in SIZE_IDS:
+        params.append(("size_ids[]", s))
+    for st in STATUS_IDS:
+        params.append(("status_ids[]", st))
+    for c in COLOR_IDS:
+        params.append(("color_ids[]", c))
+
     headers = {
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "fr-FR,fr;q=0.9",
@@ -180,7 +189,7 @@ def chercher_articles(session, cookie_header, mot_cle):
         )
         return items
     else:
-        print(f"[!] Erreur API ({resp.status_code}) sur '{mot_cle}'")
+        print(f"[!] Erreur API ({resp.status_code}) sur '{search_text or 'cat_1814'}'")
         return []
 
 def extraire_montant(valeur):
@@ -205,7 +214,18 @@ def extraire_attribut_vinted(item, cles_possibles, nom_attribut=None, defaut="No
                 return attr.get("value") or attr.get("title") or defaut
     return defaut
 
-def envoyer_discord(item, mot_cle):
+def couleur_autorisee(couleur_extraite):
+    """Sécurité supplémentaire si Vinted retourne l'attribut couleur de l'annonce."""
+    if not couleur_extraite or "Noir / Bleu marine" in couleur_extraite:
+        return True
+    c = normaliser_texte(couleur_extraite)
+    couleurs_ok = ["noir", "black", "zwart", "negro", "nero", "marine", "navy", "bleu", "blue", "blauw", "azul", "blu"]
+    couleurs_ko = ["ciel", "clair", "turquoise", "electrique", "roi", "blanc", "gris", "beige", "vert", "rouge", "rose", "jaune", "marron"]
+    if any(ko in c for ko in couleurs_ko):
+        return False
+    return any(ok in c for ok in couleurs_ok)
+
+def envoyer_discord(item, label_recherche):
     titre = item.get("title") or "Quarter-zip Zara"
     url_annonce = item.get("url") or item.get("path") or f"https://www.vinted.fr/items/{item.get('id')}"
     if str(url_annonce).startswith("/"):
@@ -217,6 +237,12 @@ def envoyer_discord(item, mot_cle):
             return
     except ValueError:
         pass
+
+    couleur = extraire_attribut_vinted(
+        item, ["color", "color1"], nom_attribut="color", defaut="Noir / Bleu marine"
+    )
+    if not couleur_autorisee(couleur):
+        return
 
     prix_affiche = prix or "?"
     prix_total = (
@@ -231,9 +257,6 @@ def envoyer_discord(item, mot_cle):
     )
     etat = extraire_attribut_vinted(
         item, ["status", "condition", "status_title"], nom_attribut="status", defaut="Bon / Très bon état"
-    )
-    couleur = extraire_attribut_vinted(
-        item, ["color", "color1"], nom_attribut="color", defaut="Neutre (Noir/Blanc/Gris/Beige/Marine)"
     )
 
     photo_url = None
@@ -253,16 +276,16 @@ def envoyer_discord(item, mot_cle):
     embed = {
         "title": f"👕 {titre}",
         "url": url_annonce,
-        "color": 0x09B1BA,
+        "color": 0x111827,  # Couleur sombre Noir/Marine
         "fields": [
             {"name": "💰 Prix", "value": affichage_prix, "inline": True},
             {"name": "📏 Taille", "value": str(taille), "inline": True},
             {"name": "✨ État", "value": str(etat), "inline": True},
             {"name": "🎨 Couleur", "value": str(couleur), "inline": True},
-            {"name": "🌍 Mot-clé", "value": f"`{mot_cle}`", "inline": True},
+            {"name": "🔎 Canal", "value": f"`{label_recherche}`", "inline": True},
         ],
         "footer": {
-            "text": f"Zara Max {PRIX_MAX}€ (FR/NL/ES/IT) • Détecté à {datetime.now().strftime('%H:%M:%S')}"
+            "text": f"Zara Noir & Marine (Max {PRIX_MAX}€) • Détecté à {datetime.now().strftime('%H:%M:%S')}"
         }
     }
 
@@ -286,41 +309,33 @@ def main():
     session, cookie_header = creer_session_vinted()
     nouveautes = 0
 
-    for mot_cle in MOTS_CLES:
-        items = chercher_articles(session, cookie_header, mot_cle)
+    for rech in RECHERCHES:
+        items = chercher_articles(session, cookie_header, rech["search_text"], rech["catalog_ids"])
+        print(f"Scan [{rech['label']}] -> {len(items)} articles bruts reçus de Vinted")
+
         for item in reversed(items):
             item_id = str(item.get("id", ""))
             if not item_id or item_id in seen_ids:
                 continue
 
-            seen_ids.add(item_id)
             titre = item.get("title", "")
-
-            if not article_valide(titre):
+            # Important : on vérifie d'abord la validité avant d'envoyer
+            if not article_valide(titre, exiger_mot_zip=rech["exiger_mot_zip"]):
+                seen_ids.add(item_id)
                 continue
 
-            if not premier_lancement:
-                print(f"✅ Quarter-zip valide trouvé : {titre} [{mot_cle}]")
-                envoyer_discord(item, mot_cle)
-                nouveautes += 1
-                time.sleep(1.5)
+            seen_ids.add(item_id)
 
-        time.sleep(random.uniform(2, 4))
+            if not premier_lancement:
+                print(f"✅ Quarter-zip Noir/Marine trouvé : {titre} [{rech['label']}]")
+                envoyer_discord(item, rech["label"])
+                nouveautes += 1
+                time.sleep(1.2)
+
+        time.sleep(random.uniform(1.5, 3))
 
     sauvegarder_annonces_vues(seen_ids)
-
-    if premier_lancement:
-        requests.post(
-            DISCORD_WEBHOOK_URL,
-            json={
-                "username": "Vinted Zara Cloud",
-                "content": f"🌍 **Filtre Multilingue (FR/NL/ES/IT) + 5 Couleurs activé !** Budget max : {PRIX_MAX} €."
-            },
-            timeout=10
-        )
-        print(f"Initialisation terminée ({len(seen_ids)} annonces mémorisées).")
-    else:
-        print(f"Scan terminé ({nouveautes} nouveauté(s)).")
+    print(f"Scan terminé ({nouveautes} nouveauté(s) envoyée(s) sur Discord).")
 
 if __name__ == "__main__":
     main()
